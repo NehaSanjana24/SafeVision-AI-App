@@ -73,6 +73,8 @@ export interface CompiledReportData {
     totalScans: number;
     totalPersons: number;
     totalViolations: number;
+    resolvedViolations: number;
+    unresolvedViolations: number;
     overallCompliancePct: number;
     openIncidents: number;
     falsePositivesExcluded: number;
@@ -90,6 +92,17 @@ export interface CompiledReportData {
     oshaStandard: string;
     riskRating: string;
     requiredPPE: string;
+  }[];
+  recentViolations: {
+    id: string;
+    type: string;
+    severity: string;
+    confidencePct: number;
+    zone: string;
+    cameraId: string;
+    fileName: string;
+    status: string;
+    timestamp: string;
   }[];
   incidents: Incident[];
   selectedIncident?: Incident;
@@ -253,6 +266,8 @@ export function compileReportData(params: {
   const falsePositives = filteredViolations.filter((v) => v.isFalsePositive).length;
   const validViolations = filteredViolations.filter((v) => !v.isFalsePositive);
   const totalViolations = validViolations.length;
+  const resolvedViolations = validViolations.filter((v) => Boolean(v.resolved)).length;
+  const unresolvedViolations = Math.max(0, totalViolations - resolvedViolations);
 
   const avgCompliance =
     filteredScans.length > 0
@@ -297,6 +312,21 @@ export function compileReportData(params: {
     };
   });
 
+  const recentViolations = [...validViolations]
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .slice(0, 25)
+    .map((v) => ({
+      id: v.id,
+      type: v.type,
+      severity: (v.severity || OSHA_STANDARDS[v.type]?.riskRating || 'Medium').toUpperCase(),
+      confidencePct: Math.round((v.confidence || 0) * 100),
+      zone: v.zone || 'A',
+      cameraId: v.cameraId || 'CAM-01',
+      fileName: v.fileName,
+      status: v.resolved ? 'Resolved' : 'Open',
+      timestamp: v.createdAt,
+    }));
+
   const maxThumbLimit = parameters.includeEvidenceThumbnails ? Math.max(0, parameters.maxThumbnails ?? 6) : 0;
   const evidenceThumbnails = validViolations.slice(0, maxThumbLimit).map((v) => ({
     fileName: v.fileName,
@@ -326,13 +356,13 @@ export function compileReportData(params: {
     ? {
         executiveSummary: isEs
           ? `Resumen cuantitativo del período: ${totalScans} inspecciones visuales, ${totalViolations} infracciones validadas, cumplimiento promedio de ${avgCompliance}%.`
-          : `Quantitative summary for selected window: ${totalScans} visual scans evaluated across ${totalPersons} personnel observations with ${avgCompliance}% overall PPE compliance and ${totalViolations} validated violations.`,
+          : `Quantitative summary for selected window: ${totalScans} visual scans evaluated across ${totalPersons} personnel observations with ${avgCompliance}% overall PPE compliance and ${totalViolations} validated violations (${resolvedViolations} resolved, ${unresolvedViolations} open).`,
         keyObservations: [],
         correctiveRecommendations: [],
       }
     : isEs
     ? {
-        executiveSummary: `Durante el período evaluado, SafeVision AI procesó ${totalScans} eventos de inspección visual (${totalPersons} observaciones de personal). El cumplimiento alcanzó ${avgCompliance}%, con ${totalViolations} infracciones validadas y ${falsePositives} falsos positivos reconciliados.${
+        executiveSummary: `Durante el período evaluado, SafeVision AI procesó ${totalScans} eventos de inspección visual (${totalPersons} observaciones de personal). El cumplimiento alcanzó ${avgCompliance}%, con ${totalViolations} infracciones validadas (${resolvedViolations} resueltas, ${unresolvedViolations} abiertas) y ${falsePositives} falsos positivos reconciliados.${
           selectedIncident
             ? ` Enfoque del incidente #${selectedIncident.incidentNumber}: ${selectedIncident.summary}`
             : ''
@@ -349,7 +379,7 @@ export function compileReportData(params: {
         ],
       }
     : {
-        executiveSummary: `During the evaluated period, SafeVision AI processed ${totalScans} visual inspection events covering ${totalPersons} personnel observations. Site compliance achieved ${avgCompliance}%, with ${totalViolations} validated safety infractions logged and ${falsePositives} false-positive detections reconciled.${
+        executiveSummary: `During the evaluated period, SafeVision AI processed ${totalScans} visual inspection events covering ${totalPersons} personnel observations. Site compliance achieved ${avgCompliance}%, with ${totalViolations} validated safety infractions logged (${resolvedViolations} resolved, ${unresolvedViolations} active open) and ${falsePositives} false-positive detections reconciled.${
           selectedIncident
             ? ` Incident #${selectedIncident.incidentNumber} Focus: ${selectedIncident.summary}`
             : ''
@@ -391,12 +421,15 @@ export function compileReportData(params: {
       totalScans,
       totalPersons,
       totalViolations,
+      resolvedViolations,
+      unresolvedViolations,
       overallCompliancePct: avgCompliance,
       openIncidents: filteredIncidents.filter((i) => i.status === 'open' || i.status === 'investigating').length,
       falsePositivesExcluded: falsePositives,
     },
     zoneBreakdown,
     violationBreakdown,
+    recentViolations,
     incidents: filteredIncidents,
     selectedIncident,
     correctiveActions: filteredActions,
@@ -465,12 +498,15 @@ export async function exportReportToPDF(
   doc.text(report.title, margin, y);
 
   y += 6.5;
-  doc.setFontSize(9);
+  doc.setFontSize(8.5);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(100, 116, 139);
   const reviewTag = report.aiReviewedBy ? ` | Reviewed by: ${report.aiReviewedBy}` : '';
+  const scopeTag = `Window: ${report.parameters.dateRange.toUpperCase()} | Zones: ${
+    report.parameters.zones.join(', ') || 'ALL'
+  }`;
   doc.text(
-    `ID: ${report.reportId} | Author: ${report.generatedBy} | Lang: ${report.parameters.language.toUpperCase()}${reviewTag}`,
+    `ID: ${report.reportId} | Author: ${report.generatedBy} | ${scopeTag} | Lang: ${report.parameters.language.toUpperCase()}${reviewTag}`,
     margin,
     y
   );
@@ -479,7 +515,10 @@ export async function exportReportToPDF(
   const kpiBoxWidth = (pageWidth - margin * 2 - 9) / 4;
   const kpisToRender = [
     { label: 'Compliance', value: `${report.kpis.overallCompliancePct}%` },
-    { label: 'Violations', value: `${report.kpis.totalViolations}` },
+    {
+      label: `Violations (${report.kpis.resolvedViolations} Resolved)`,
+      value: `${report.kpis.totalViolations}`,
+    },
     { label: 'Total Scans', value: `${report.kpis.totalScans}` },
     { label: 'Open Incidents', value: `${report.kpis.openIncidents}` },
   ];
@@ -491,13 +530,13 @@ export async function exportReportToPDF(
     doc.setDrawColor(203, 213, 225);
     doc.roundedRect(bx, y, kpiBoxWidth, 16, 2, 2, 'S');
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.5);
+    doc.setFontSize(7.2);
     doc.setTextColor(100, 116, 139);
-    doc.text(kpi.label, bx + 4, y + 5.5);
+    doc.text(kpi.label, bx + 3.5, y + 5.5);
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(12);
     doc.setTextColor(15, 23, 42);
-    doc.text(kpi.value, bx + 4, y + 12.5);
+    doc.text(kpi.value, bx + 3.5, y + 12.5);
   });
 
   y += 23;
@@ -515,6 +554,10 @@ export async function exportReportToPDF(
   y += splitSummary.length * 4.3 + 3;
 
   if (report.aiNarrative.keyObservations.length > 0) {
+    if (y > pageHeight - 35) {
+      doc.addPage();
+      y = 18;
+    }
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(9.5);
     doc.setTextColor(15, 23, 42);
@@ -522,12 +565,42 @@ export async function exportReportToPDF(
     y += 4.5;
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(8.5);
+    doc.setTextColor(51, 65, 85);
     report.aiNarrative.keyObservations.forEach((obs) => {
       const lines = doc.splitTextToSize(`• ${obs}`, pageWidth - margin * 2 - 3);
+      if (y + lines.length * 3.8 > pageHeight - 20) {
+        doc.addPage();
+        y = 18;
+      }
       doc.text(lines, margin + 2, y);
       y += lines.length * 3.8 + 1;
     });
     y += 2;
+  }
+
+  if (report.aiNarrative.correctiveRecommendations.length > 0) {
+    if (y > pageHeight - 35) {
+      doc.addPage();
+      y = 18;
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text(report.sectionLabels.recommendations, margin, y);
+    y += 4.5;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    doc.setTextColor(51, 65, 85);
+    report.aiNarrative.correctiveRecommendations.forEach((rec) => {
+      const lines = doc.splitTextToSize(`• ${rec}`, pageWidth - margin * 2 - 3);
+      if (y + lines.length * 3.8 > pageHeight - 20) {
+        doc.addPage();
+        y = 18;
+      }
+      doc.text(lines, margin + 2, y);
+      y += lines.length * 3.8 + 1;
+    });
+    y += 3;
   }
 
   // Optional embedded chart snapshot via html2canvas
@@ -549,6 +622,10 @@ export async function exportReportToPDF(
     }
   }
 
+  if (y > pageHeight - 48) {
+    doc.addPage();
+    y = 18;
+  }
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
   doc.setTextColor(15, 23, 42);
@@ -571,7 +648,7 @@ export async function exportReportToPDF(
     margin: { left: margin, right: margin },
   });
 
-  // --- PAGE 2: VIOLATIONS, ACTIONS, CITATIONS & SIGN-OFF ---
+  // --- PAGE 2: VIOLATIONS, INCIDENTS, ACTIONS, CITATIONS & SIGN-OFF ---
   doc.addPage();
   y = 18;
 
@@ -601,8 +678,73 @@ export async function exportReportToPDF(
   });
 
   let nextY = ((doc as any).lastAutoTable?.finalY || y + 30) + 8;
+
+  // Incidents Log Table (if incidents present in scope)
+  if (report.incidents.length > 0) {
+    if (nextY > pageHeight - 45) {
+      doc.addPage();
+      nextY = 18;
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    doc.setTextColor(15, 23, 42);
+    doc.text(`Safety Incidents Log (${report.incidents.length})`, margin, nextY);
+
+    autoTable(doc, {
+      startY: nextY + 3,
+      head: [['Incident #', 'Title / Summary', 'Zone', 'Severity', 'Status']],
+      body: report.incidents.slice(0, 15).map((inc) => [
+        `#${inc.incidentNumber || inc.id.slice(-4)}`,
+        (inc.title || inc.summary || 'Safety Incident').slice(0, 65),
+        inc.zone ? `Zone ${inc.zone}` : 'Site',
+        (inc.severity || 'medium').toUpperCase(),
+        (inc.status || 'open').toUpperCase(),
+      ]),
+      theme: 'striped',
+      headStyles: { fillColor: [180, 83, 9], fontSize: 8 },
+      bodyStyles: { fontSize: 7.5 },
+      margin: { left: margin, right: margin },
+    });
+    nextY = ((doc as any).lastAutoTable?.finalY || nextY + 30) + 8;
+  }
+
+  // Recent Safety Violation Records Table
+  if (report.recentViolations.length > 0) {
+    if (nextY > pageHeight - 45) {
+      doc.addPage();
+      nextY = 18;
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    doc.setTextColor(15, 23, 42);
+    doc.text(`Safety Violation Records (${report.recentViolations.length} latest)`, margin, nextY);
+
+    autoTable(doc, {
+      startY: nextY + 3,
+      head: [['Hazard Class', 'Severity', 'Zone / Camera', 'Confidence', 'Status', 'Date']],
+      body: report.recentViolations.map((rv) => [
+        rv.type,
+        rv.severity,
+        `Zone ${rv.zone} · ${rv.cameraId}`,
+        `${rv.confidencePct}%`,
+        rv.status,
+        rv.timestamp.slice(0, 10),
+      ]),
+      theme: 'striped',
+      headStyles: { fillColor: [159, 18, 57], fontSize: 8 },
+      bodyStyles: { fontSize: 7.5 },
+      margin: { left: margin, right: margin },
+    });
+    nextY = ((doc as any).lastAutoTable?.finalY || nextY + 30) + 8;
+  }
+
+  if (nextY > pageHeight - 45) {
+    doc.addPage();
+    nextY = 18;
+  }
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
+  doc.setTextColor(15, 23, 42);
   doc.text(report.sectionLabels.correctiveActions, margin, nextY);
 
   autoTable(doc, {
@@ -627,19 +769,26 @@ export async function exportReportToPDF(
   nextY = ((doc as any).lastAutoTable?.finalY || nextY + 30) + 8;
 
   if (report.policyCitations.length > 0) {
-    if (nextY > pageHeight - 55) {
+    if (nextY > pageHeight - 45) {
       doc.addPage();
       nextY = 18;
     }
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(10);
+    doc.setTextColor(15, 23, 42);
     doc.text('Policy & Standards References', margin, nextY);
     nextY += 4.5;
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(8);
+    doc.setTextColor(51, 65, 85);
     report.policyCitations.forEach((cite) => {
-      doc.text(`• ${cite}`, margin + 2, nextY);
-      nextY += 4;
+      const citeLines = doc.splitTextToSize(`• ${cite}`, pageWidth - margin * 2 - 4);
+      if (nextY + citeLines.length * 4 > pageHeight - 18) {
+        doc.addPage();
+        nextY = 18;
+      }
+      doc.text(citeLines, margin + 2, nextY);
+      nextY += citeLines.length * 4 + 1;
     });
     nextY += 4;
   }
@@ -803,7 +952,7 @@ export async function exportSummarizedCompliancePDF(report: CompiledReportData):
     {
       label: 'VIOLATIONS',
       value: `${report.kpis.totalViolations}`,
-      sub: `${report.kpis.falsePositivesExcluded} FP Excluded`,
+      sub: `${report.kpis.resolvedViolations} Resolved · ${report.kpis.falsePositivesExcluded} FP`,
       fill: [255, 241, 242],
       border: [244, 63, 94],
       accent: [190, 18, 60],
@@ -1018,4 +1167,227 @@ export function exportReportToCSV(report: CompiledReportData): string {
   }
 
   return rows.join('\r\n');
+}
+
+/**
+ * Escapes spreadsheet string cells to prevent Excel/CSV formula injection (=, +, -, @, \t, \r).
+ */
+export function sanitizeExcelCell(value: string | number | boolean | undefined | null): string | number | boolean {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  const str = String(value);
+  return /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+}
+
+/**
+ * Dynamically imports xlsx to build a multi-sheet Excel (.xlsx) workbook for the compiled audit report.
+ */
+export async function exportReportToExcel(report: CompiledReportData): Promise<Blob> {
+  const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const XLSX = await import('xlsx');
+  const workbook = XLSX.utils.book_new();
+
+  // Sheet 1: Executive Summary & KPIs
+  const summaryRows: Array<Array<string | number>> = [
+    ['SafeVision AI · Workplace Safety & PPE Compliance Report'],
+    ['Report ID', sanitizeExcelCell(report.reportId) as string],
+    ['Title', sanitizeExcelCell(report.title) as string],
+    ['Type', sanitizeExcelCell(report.type) as string],
+    ['Generated At', sanitizeExcelCell(report.generatedAt) as string],
+    ['Generated By', sanitizeExcelCell(report.generatedBy) as string],
+    ['Reviewed By', sanitizeExcelCell(report.aiReviewedBy || 'Pending Review') as string],
+    ['Timeframe', sanitizeExcelCell(report.parameters.dateRange.toUpperCase()) as string],
+    ['Zones', sanitizeExcelCell(report.parameters.zones.join(', ') || 'ALL') as string],
+    [],
+    ['Key Performance Indicators', 'Value'],
+    ['Total Visual Inspections', report.kpis.totalScans],
+    ['Total Personnel Observed', report.kpis.totalPersons],
+    ['Total Validated PPE Violations', report.kpis.totalViolations],
+    ['Resolved Violations', report.kpis.resolvedViolations],
+    ['Unresolved Open Violations', report.kpis.unresolvedViolations],
+    ['False Positives Excluded', report.kpis.falsePositivesExcluded],
+    ['Overall PPE Compliance (%)', report.kpis.overallCompliancePct],
+    ['Open Incidents', report.kpis.openIncidents],
+    [],
+    ['Executive Summary'],
+    [sanitizeExcelCell(report.aiNarrative.executiveSummary) as string],
+  ];
+  const summarySheet = XLSX.utils.aoa_to_sheet(summaryRows);
+  summarySheet['!cols'] = [{ wch: 32 }, { wch: 68 }];
+  XLSX.utils.book_append_sheet(workbook, summarySheet, 'Executive Summary');
+
+  // Sheet 2: Zone Breakdown
+  const zoneHeader = ['Zone', 'Visual Scans', 'Violations', 'Compliance (%)', 'Risk Band'];
+  const zoneRows = report.zoneBreakdown.map((z) => [
+    `Zone ${z.zone}`,
+    z.scansCount,
+    z.violationsCount,
+    z.compliancePct,
+    sanitizeExcelCell(z.riskBand),
+  ]);
+  const zoneSheet = XLSX.utils.aoa_to_sheet([zoneHeader, ...zoneRows]);
+  zoneSheet['!cols'] = [{ wch: 14 }, { wch: 14 }, { wch: 14 }, { wch: 16 }, { wch: 16 }];
+  XLSX.utils.book_append_sheet(workbook, zoneSheet, 'Zone Breakdown');
+
+  // Sheet 3: PPE Violations Breakdown & OSHA Mapping
+  const ppeHeader = ['Violation Class', 'Count', 'OSHA Standard', 'Risk Rating', 'Required PPE'];
+  const ppeRows =
+    report.violationBreakdown.length > 0
+      ? report.violationBreakdown.map((v) => [
+          sanitizeExcelCell(v.classType),
+          v.count,
+          sanitizeExcelCell(v.oshaStandard),
+          sanitizeExcelCell(v.riskRating),
+          sanitizeExcelCell(v.requiredPPE),
+        ])
+      : [['None', 0, 'OSHA 1910.132(a)', 'Low', 'Compliant']];
+  const ppeSheet = XLSX.utils.aoa_to_sheet([ppeHeader, ...ppeRows]);
+  ppeSheet['!cols'] = [{ wch: 22 }, { wch: 10 }, { wch: 22 }, { wch: 14 }, { wch: 46 }];
+  XLSX.utils.book_append_sheet(workbook, ppeSheet, 'PPE Violations');
+
+  // Sheet 4: Individual Violation Records
+  const recordsHeader = ['Violation ID', 'Hazard Class', 'Severity', 'Confidence (%)', 'Zone', 'Camera', 'File Name', 'Status', 'Timestamp'];
+  const recordsRows =
+    report.recentViolations.length > 0
+      ? report.recentViolations.map((rv) => [
+          sanitizeExcelCell(rv.id),
+          sanitizeExcelCell(rv.type),
+          sanitizeExcelCell(rv.severity),
+          rv.confidencePct,
+          sanitizeExcelCell(rv.zone),
+          sanitizeExcelCell(rv.cameraId),
+          sanitizeExcelCell(rv.fileName),
+          sanitizeExcelCell(rv.status),
+          sanitizeExcelCell(rv.timestamp),
+        ])
+      : [['-', 'None', '-', 100, '-', '-', '-', 'Clean', report.generatedAt]];
+  const recordsSheet = XLSX.utils.aoa_to_sheet([recordsHeader, ...recordsRows]);
+  recordsSheet['!cols'] = [
+    { wch: 24 },
+    { wch: 18 },
+    { wch: 12 },
+    { wch: 15 },
+    { wch: 10 },
+    { wch: 12 },
+    { wch: 28 },
+    { wch: 12 },
+    { wch: 24 },
+  ];
+  XLSX.utils.book_append_sheet(workbook, recordsSheet, 'Violation Records');
+
+  // Sheet 5: Incidents & Corrective Actions
+  const actionsHeader = ['Record Kind', 'ID', 'Title / Summary', 'Zone', 'Owner / Severity', 'Due Date / Created', 'Status'];
+  const incidentRows = report.incidents.map((inc) => [
+    'Incident',
+    sanitizeExcelCell(`#${inc.incidentNumber || inc.id.slice(-6)}`),
+    sanitizeExcelCell(inc.title || inc.summary),
+    sanitizeExcelCell(inc.zone ? `Zone ${inc.zone}` : 'Site'),
+    sanitizeExcelCell((inc.severity || 'medium').toUpperCase()),
+    sanitizeExcelCell(inc.createdAt),
+    sanitizeExcelCell((inc.status || 'open').toUpperCase()),
+  ]);
+  const actionRows = report.correctiveActions.map((ca) => [
+    'Corrective Action',
+    sanitizeExcelCell(ca.id),
+    sanitizeExcelCell(ca.title),
+    sanitizeExcelCell(`Zone ${ca.zone}`),
+    sanitizeExcelCell(ca.ownerRole),
+    sanitizeExcelCell(ca.dueDate),
+    sanitizeExcelCell(ca.status.toUpperCase()),
+  ]);
+  const opsRows = [...incidentRows, ...actionRows];
+  const opsSheet = XLSX.utils.aoa_to_sheet([
+    actionsHeader,
+    ...(opsRows.length > 0 ? opsRows : [['None', '-', 'No incidents or corrective actions in period', '-', '-', '-', '-']]),
+  ]);
+  opsSheet['!cols'] = [
+    { wch: 18 },
+    { wch: 18 },
+    { wch: 44 },
+    { wch: 12 },
+    { wch: 22 },
+    { wch: 22 },
+    { wch: 14 },
+  ];
+  XLSX.utils.book_append_sheet(workbook, opsSheet, 'Incidents & Actions');
+
+  const arrayBuffer = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
+  const blob = new Blob([arrayBuffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  recordMetric(
+    'report_pdf',
+    (typeof performance !== 'undefined' ? performance.now() : Date.now()) - start
+  );
+  return blob;
+}
+
+/**
+ * Exports a filtered array of Violation records directly to an Excel (.xlsx) workbook.
+ */
+export async function exportViolationsToExcel(violations: Violation[]): Promise<Blob> {
+  const XLSX = await import('xlsx');
+  const workbook = XLSX.utils.book_new();
+  const header = [
+    'Violation ID',
+    'Scan ID',
+    'Hazard Type',
+    'Severity',
+    'Confidence (%)',
+    'Source Type',
+    'File Name',
+    'Zone',
+    'Camera ID',
+    'Status',
+    'False Positive',
+    'Logged At',
+  ];
+  const rows = violations.map((v) => [
+    sanitizeExcelCell(v.id),
+    sanitizeExcelCell(v.scanId),
+    sanitizeExcelCell(v.type),
+    sanitizeExcelCell((v.severity || OSHA_STANDARDS[v.type]?.riskRating || 'medium').toUpperCase()),
+    Math.round((v.confidence || 0) * 100),
+    sanitizeExcelCell(v.sourceType),
+    sanitizeExcelCell(v.fileName),
+    sanitizeExcelCell(v.zone ? `Zone ${v.zone}` : 'Unassigned'),
+    sanitizeExcelCell(v.cameraId || 'CAM-01'),
+    sanitizeExcelCell(v.resolved ? 'Resolved' : 'Open'),
+    v.isFalsePositive ? 'Yes' : 'No',
+    sanitizeExcelCell(v.createdAt),
+  ]);
+  const sheet = XLSX.utils.aoa_to_sheet([header, ...rows]);
+  sheet['!cols'] = [
+    { wch: 24 },
+    { wch: 22 },
+    { wch: 16 },
+    { wch: 12 },
+    { wch: 15 },
+    { wch: 12 },
+    { wch: 28 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 14 },
+    { wch: 24 },
+  ];
+  XLSX.utils.book_append_sheet(workbook, sheet, 'Safety Violations');
+  const arrayBuffer = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
+  return new Blob([arrayBuffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+}
+
+/**
+ * Reliably triggers a browser file download from a Blob with deferred object URL cleanup.
+ */
+export function downloadBlob(blob: Blob, filename: string): void {
+  const blobUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = blobUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
 }

@@ -1,6 +1,6 @@
 import { DetectionResult, DetectionBox, PPESettings, Violation } from '../types';
 import { getInferenceApiUrl } from '../utils/env';
-import { downscaleImageBlob, computeBlobKey, getCachedDetection, setCachedDetection } from '../utils/imageCache';
+import { downscaleImageBlob, computeBlobKey, getCachedDetection, setCachedDetection, clearDetectionCache } from '../utils/imageCache';
 import { validateDetectionResponse } from '../utils/vision';
 import { recordMetric } from '../utils/logger';
 
@@ -206,6 +206,8 @@ export const detector = {
     } else {
       localStorage.removeItem('safevision_custom_inference_url');
     }
+    lastYoloFailureTimestamp = 0;
+    clearDetectionCache();
   },
 
   /**
@@ -272,7 +274,9 @@ export const detector = {
   async detect(imageBlob: Blob, conf: number = 0.4, options?: { signal?: AbortSignal }): Promise<DetectionResult> {
     const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const optimizedBlob = await downscaleImageBlob(imageBlob, 1280);
-    const cacheKey = await computeBlobKey(optimizedBlob, conf);
+    const inferenceUrl = this.getInferenceUrl();
+    const rawCacheKey = await computeBlobKey(optimizedBlob, conf);
+    const cacheKey = `${inferenceUrl || 'gemini'}_${rawCacheKey}`;
     const cached = getCachedDetection(cacheKey);
     if (cached) {
       const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs;
@@ -280,7 +284,6 @@ export const detector = {
       return cached;
     }
 
-    const inferenceUrl = this.getInferenceUrl();
     let result: DetectionResult;
 
     // Circuit breaker: If YOLO failed in the last 40 seconds, seamlessly route to Gemini vision
@@ -291,7 +294,12 @@ export const detector = {
       result = await this.detectGemini(optimizedBlob, conf, options?.signal);
     }
 
-    setCachedDetection(cacheKey, result);
+    // Do not cache transient local heuristic fallback payloads so real endpoints are retried next scan
+    const isDegradedFallback =
+      result.source === 'Local Heuristic Engine' || result.source === 'heuristic_fallback';
+    if (!isDegradedFallback) {
+      setCachedDetection(cacheKey, result);
+    }
     const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startMs;
     recordMetric('detect_image', elapsed);
     return result;
@@ -488,6 +496,57 @@ export const detector = {
             confidence: p.confidence,
             frameTime: scanMeta.frameTime,
             bbox: [p.bbox[0], Math.round(p.bbox[1] + (p.bbox[3] - p.bbox[1]) * 0.25), p.bbox[2], Math.round(p.bbox[1] + (p.bbox[3] - p.bbox[1]) * 0.7)],
+            evidenceImage: scanMeta.evidenceImage,
+            createdAt: new Date().toISOString(),
+          });
+        }
+      }
+
+      if (settings.requiredItems.mask && !detectedClassesLower.some((c) => c.includes('mask') || c.includes('respirator')) && !violations.some((v) => v.type.includes('MASK'))) {
+        for (const p of personBoxes) {
+          violations.push({
+            id: `viol_msk_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
+            scanId: scanMeta.scanId,
+            sourceType: scanMeta.sourceType,
+            fileName: scanMeta.fileName,
+            type: 'NO-Mask',
+            confidence: p.confidence,
+            frameTime: scanMeta.frameTime,
+            bbox: [p.bbox[0], Math.round(p.bbox[1] + (p.bbox[3] - p.bbox[1]) * 0.12), p.bbox[2], Math.round(p.bbox[1] + (p.bbox[3] - p.bbox[1]) * 0.3)],
+            evidenceImage: scanMeta.evidenceImage,
+            createdAt: new Date().toISOString(),
+          });
+        }
+      }
+
+      if (settings.requiredItems.gloves && !detectedClassesLower.some((c) => c.includes('glove')) && !violations.some((v) => v.type.includes('GLOVE'))) {
+        for (const p of personBoxes) {
+          violations.push({
+            id: `viol_glv_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
+            scanId: scanMeta.scanId,
+            sourceType: scanMeta.sourceType,
+            fileName: scanMeta.fileName,
+            type: 'Missing Gloves',
+            confidence: p.confidence,
+            frameTime: scanMeta.frameTime,
+            bbox: [p.bbox[0], Math.round(p.bbox[1] + (p.bbox[3] - p.bbox[1]) * 0.45), p.bbox[2], Math.round(p.bbox[1] + (p.bbox[3] - p.bbox[1]) * 0.72)],
+            evidenceImage: scanMeta.evidenceImage,
+            createdAt: new Date().toISOString(),
+          });
+        }
+      }
+
+      if (settings.requiredItems.goggles && !detectedClassesLower.some((c) => c.includes('goggle') || c.includes('glass')) && !violations.some((v) => v.type.includes('GOGGLE'))) {
+        for (const p of personBoxes) {
+          violations.push({
+            id: `viol_gog_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
+            scanId: scanMeta.scanId,
+            sourceType: scanMeta.sourceType,
+            fileName: scanMeta.fileName,
+            type: 'NO-Goggles',
+            confidence: p.confidence,
+            frameTime: scanMeta.frameTime,
+            bbox: [p.bbox[0], Math.round(p.bbox[1] + (p.bbox[3] - p.bbox[1]) * 0.08), p.bbox[2], Math.round(p.bbox[1] + (p.bbox[3] - p.bbox[1]) * 0.22)],
             evidenceImage: scanMeta.evidenceImage,
             createdAt: new Date().toISOString(),
           });

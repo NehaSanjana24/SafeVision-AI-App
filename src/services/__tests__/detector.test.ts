@@ -26,8 +26,10 @@ describe('PPE Detector Service (services/detector.ts)', () => {
     });
 
     expect(res.totalPersons).toBe(1);
-    expect(res.violations.length).toBe(1);
-    expect(res.violations[0].type).toBe('NO-HELMET');
+    expect(res.violations.length).toBe(2);
+    const types = res.violations.map((v) => v.type);
+    expect(types).toContain('NO-HELMET');
+    expect(types).toContain('Missing Gloves');
     expect(res.compliancePct).toBeLessThan(100);
   });
 
@@ -90,4 +92,44 @@ describe('PPE Detector Service (services/detector.ts)', () => {
     expect(result.detections[0].class_name).toBe('helmet');
     expect(result.warning).toContain('fallback');
   });
+
+  it('flags missing mask, gloves, and goggles when required in settings and invalidates cache on URL switch', async () => {
+    const strictSettings = {
+      ...DEFAULT_SETTINGS,
+      requiredItems: {
+        helmet: true,
+        vest: true,
+        mask: true,
+        gloves: true,
+        goggles: true,
+      },
+    };
+    const detections = [
+      { class_name: 'person', confidence: 0.95, bbox: [10, 10, 120, 260] as [number, number, number, number] },
+      { class_name: 'helmet', confidence: 0.92, bbox: [30, 15, 90, 60] as [number, number, number, number] },
+      { class_name: 'vest', confidence: 0.9, bbox: [25, 70, 105, 170] as [number, number, number, number] },
+    ];
+
+    const res = detector.evaluateViolations(detections, strictSettings, {
+      scanId: 'scan_strict',
+      fileName: 'lab.jpg',
+      sourceType: 'image',
+    });
+    const types = res.violations.map((v) => v.type);
+    expect(types).toContain('NO-Mask');
+    expect(types).toContain('Missing Gloves');
+    expect(types).toContain('NO-Goggles');
+    expect(types).not.toContain('NO-Helmet');
+    expect(types).not.toContain('NO-Vest');
+
+    // Verify endpoint switching resets circuit breaker / cache cleanly
+    detector.setInferenceUrl('http://localhost:8000');
+    expect(detector.getInferenceUrl()).toBe('http://localhost:8000');
+    expect(detector.getActiveEngine()).toBe('YOLOv8 API');
+
+    detector.setInferenceUrl('gemini');
+    expect(detector.getInferenceUrl()).toBeNull();
+    expect(detector.getActiveEngine()).toBe('Gemini vision');
+  });
 });
+

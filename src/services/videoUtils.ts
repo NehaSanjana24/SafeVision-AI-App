@@ -50,11 +50,11 @@ export function loadVideoElement(source: string | File | Blob): Promise<{
     video.muted = true;
     video.playsInline = true;
     video.preload = 'auto';
-    video.crossOrigin = 'anonymous';
-    (video as any).autoplay = false;
-
     let objectUrl: string | null = null;
     if (typeof source === 'string') {
+      if (source.startsWith('http://') || source.startsWith('https://')) {
+        video.crossOrigin = 'anonymous';
+      }
       video.src = source;
     } else {
       objectUrl = URL.createObjectURL(source);

@@ -2,8 +2,8 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
-import { detector, detectVideo, API_URL, VideoUploadProgress } from '../services/detector';
-import { extractVideoFrames, createLightweightVideoClip, formatBytes } from '../services/videoUtils';
+import { detector, detectVideo, VideoUploadProgress } from '../services/detector';
+import { extractVideoFrames, formatBytes } from '../services/videoUtils';
 import { repository } from '../services/storage';
 import { DetectionBox, DetectionResult, PPESettings, Scan, Violation, ExtractedField } from '../types';
 import { BoundingBoxCanvas, BoundingBoxCanvasHandle } from '../components/detection/BoundingBoxCanvas';
@@ -16,25 +16,22 @@ import {
   ShieldAlert,
   CheckCircle,
   Play,
-  RotateCcw,
   Sparkles,
   Download,
-  Check,
   AlertTriangle,
   ChevronDown,
   ChevronUp,
   Cpu,
   Layers,
-  Save,
   Flag,
   Zap,
   StopCircle,
   FileVideo,
-  Clock,
   BookOpen,
   Bot,
   BarChart2,
-  Workflow,
+  MapPin,
+  Camera,
 } from 'lucide-react';
 import { FalsePositiveModal, FalsePositiveTarget } from '../components/detection/FalsePositiveModal';
 import { CustomModelModal } from '../components/model/CustomModelModal';
@@ -98,14 +95,20 @@ export const DetectionPage: React.FC = () => {
   // Image State
   const [selectedImage, setSelectedImage] = useState<string | null>(DEMO_SAMPLES[0].url);
   const [imageFile, setImageFile] = useState<File | null>(null);
+  const [selectedPresetName, setSelectedPresetName] = useState<string>('construction_crew_sample.jpg');
   const [imageDetections, setImageDetections] = useState<DetectionBox[]>([]);
   const [detectingImage, setDetectingImage] = useState(false);
   const [selectedClassFilter, setSelectedClassFilter] = useState<string | null>(null);
+  const [lastDetectionMeta, setLastDetectionMeta] = useState<{ source?: string; warning?: string } | null>(null);
   const [lastViolationResult, setLastViolationResult] = useState<{
     violations: Violation[];
     compliancePct: number;
     totalPersons: number;
   } | null>(null);
+
+  // Site telemetry metadata
+  const [selectedZone, setSelectedZone] = useState<'A' | 'B' | 'C' | 'D'>('A');
+  const [selectedCamera, setSelectedCamera] = useState<string>('CAM-01');
 
   // Video State
   const [videoSrc, setVideoSrc] = useState<string | null>(null);
@@ -119,39 +122,62 @@ export const DetectionPage: React.FC = () => {
   const [videoProcessing, setVideoProcessing] = useState(false);
   const [videoProgress, setVideoProgress] = useState(0);
   const [yoloElapsedSeconds, setYoloElapsedSeconds] = useState(0);
-  const [serverHealth, setServerHealth] = useState<'checking' | 'online' | 'waking' | 'offline'>('checking');
+  const [serverHealth, setServerHealth] = useState<'checking' | 'online' | 'waking' | 'offline' | 'gemini'>('checking');
   const abortExtractRef = useRef<AbortController | null>(null);
   const imageDetectAbortRef = useRef<AbortController | null>(null);
+  const imageObjectUrlRef = useRef<string | null>(null);
+  const videoObjectUrlRef = useRef<string | null>(null);
+  const annotatedVideoUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
     return () => {
       abortExtractRef.current?.abort();
       imageDetectAbortRef.current?.abort();
+      if (imageObjectUrlRef.current) URL.revokeObjectURL(imageObjectUrlRef.current);
+      if (videoObjectUrlRef.current) URL.revokeObjectURL(videoObjectUrlRef.current);
+      if (annotatedVideoUrlRef.current) URL.revokeObjectURL(annotatedVideoUrlRef.current);
     };
   }, []);
 
-  // Pre-warm backend & check health when video tab is selected
+  // Pre-warm backend & check health when video tab or custom model modal changes
   useEffect(() => {
-    if (activeTab === 'video') {
-      detector.prewarmYoloServer();
-      const controller = new AbortController();
-      const tid = setTimeout(() => {
-        controller.abort();
-        setServerHealth('waking');
-      }, 3500);
-
-      fetch(`${API_URL}/health`, { signal: controller.signal })
-        .then((res) => {
-          clearTimeout(tid);
-          if (res.ok) setServerHealth('online');
-          else setServerHealth('waking');
-        })
-        .catch(() => {
-          clearTimeout(tid);
-          setServerHealth('waking');
-        });
+    if (activeTab !== 'video') return;
+    const inferenceUrl = detector.getInferenceUrl();
+    if (!inferenceUrl) {
+      setServerHealth('gemini');
+      return;
     }
-  }, [activeTab]);
+
+    let cancelled = false;
+    setServerHealth('checking');
+    detector.prewarmYoloServer();
+    const controller = new AbortController();
+    const cleanUrl = inferenceUrl.replace(/\/+$/, '');
+    const tid = setTimeout(() => {
+      controller.abort();
+      if (!cancelled) setServerHealth('waking');
+    }, 3500);
+
+    fetch(`${cleanUrl}/health`, { signal: controller.signal })
+      .then((res) => {
+        clearTimeout(tid);
+        if (cancelled) return;
+        if (res.ok) setServerHealth('online');
+        else if (res.status === 502 || res.status === 503 || res.status === 504) setServerHealth('waking');
+        else setServerHealth('offline');
+      })
+      .catch((err) => {
+        clearTimeout(tid);
+        if (cancelled) return;
+        setServerHealth(err?.name === 'AbortError' ? 'waking' : 'offline');
+      });
+
+    return () => {
+      cancelled = true;
+      clearTimeout(tid);
+      controller.abort();
+    };
+  }, [activeTab, showCustomModelModal]);
   const [videoTimeline, setVideoTimeline] = useState<
     Array<{
       time: number;
@@ -258,19 +284,26 @@ export const DetectionPage: React.FC = () => {
   };
 
   // Run image detection
-  const runImageDetection = async (imgSource: string | Blob, fileName = 'inspection.jpg') => {
+  const runImageDetection = async (imgSource: string | Blob, fileName = imageFile?.name || selectedPresetName || 'inspection.jpg') => {
     imageDetectAbortRef.current?.abort();
     const controller = new AbortController();
     imageDetectAbortRef.current = controller;
 
     setDetectingImage(true);
     setLastViolationResult(null);
+    setLastDetectionMeta(null);
 
     try {
       let blob: Blob;
       if (typeof imgSource === 'string') {
         const resp = await fetch(imgSource, { signal: controller.signal });
+        if (!resp.ok) {
+          throw new Error(`Unable to load inspection image (HTTP ${resp.status}).`);
+        }
         blob = await resp.blob();
+        if (!blob || blob.size === 0) {
+          throw new Error('Fetched image source is empty.');
+        }
       } else {
         blob = imgSource;
       }
@@ -279,6 +312,7 @@ export const DetectionPage: React.FC = () => {
         signal: controller.signal,
       });
       setImageDetections(result.detections);
+      setLastDetectionMeta({ source: result.source, warning: result.warning });
 
       // Generate scan ID and evaluate violations
       const scanId = `scan_${Date.now()}`;
@@ -288,13 +322,20 @@ export const DetectionPage: React.FC = () => {
         sourceType: 'image',
       });
 
-      setLastViolationResult(evalResult);
+      const taggedViolations = evalResult.violations.map((v) => ({
+        ...v,
+        zone: selectedZone,
+        cameraId: selectedCamera,
+      }));
+      const enrichedEval = { ...evalResult, violations: taggedViolations };
 
-      if (evalResult.violations.length > 0) {
+      setLastViolationResult(enrichedEval);
+
+      if (taggedViolations.length > 0) {
         addToast(
           'alert',
-          `${evalResult.violations.length} Safety Violation(s) Flagged!`,
-          `Missing: ${Array.from(new Set(evalResult.violations.map((v) => v.type))).join(', ')}`
+          `${taggedViolations.length} Safety Violation(s) Flagged!`,
+          `Missing: ${Array.from(new Set(taggedViolations.map((v) => v.type))).join(', ')}`
         );
       } else {
         addToast('success', '100% PPE Compliant', 'All required safety gear detected.');
@@ -302,39 +343,46 @@ export const DetectionPage: React.FC = () => {
 
       // Auto-save scan & evidence if enabled
       if (settings.autoSaveScans && currentUser) {
-        setTimeout(async () => {
-          let annotatedDataUrl = '';
+        await new Promise((r) => setTimeout(r, 150));
+        let annotatedDataUrl = '';
+        try {
           if (canvasRef.current) {
             annotatedDataUrl = canvasRef.current.getAnnotatedDataUrl();
           }
+        } catch {
+          annotatedDataUrl = '';
+        }
 
-          const scan: Scan = {
-            id: scanId,
-            userId: currentUser.id,
-            userEmail: currentUser.email,
-            sourceType: 'image',
-            fileName,
-            totalPersons: evalResult.totalPersons,
-            totalViolations: evalResult.violations.length,
-            compliancePct: evalResult.compliancePct,
-            detectedClasses: Array.from(new Set(result.detections.map((d) => d.class_name))),
-            annotatedThumbnail: annotatedDataUrl || undefined,
-            createdAt: new Date().toISOString(),
-          };
+        const scan: Scan = {
+          id: scanId,
+          userId: currentUser.id,
+          userEmail: currentUser.email,
+          sourceType: 'image',
+          fileName,
+          zone: selectedZone,
+          cameraId: selectedCamera,
+          totalPersons: evalResult.totalPersons,
+          totalViolations: taggedViolations.length,
+          compliancePct: evalResult.compliancePct,
+          detectedClasses: Array.from(new Set(result.detections.map((d) => d.class_name))),
+          annotatedThumbnail: annotatedDataUrl || undefined,
+          createdAt: new Date().toISOString(),
+        };
 
-          await repository.saveScan(scan);
+        await repository.saveScan(scan);
 
-          for (const v of evalResult.violations) {
-            await repository.saveViolation({
-              ...v,
-              evidenceImage: annotatedDataUrl || undefined,
-            });
-          }
-        }, 300);
+        for (const v of taggedViolations) {
+          await repository.saveViolation({
+            ...v,
+            evidenceImage: annotatedDataUrl || undefined,
+          });
+        }
       }
     } catch (err: any) {
-      console.error(err);
-      addToast('error', 'Detection Failed', err.message || 'Vision service error');
+      if (err?.name !== 'AbortError') {
+        console.error(err);
+        addToast('error', 'Detection Failed', err.message || 'Vision service error');
+      }
     } finally {
       setDetectingImage(false);
     }
@@ -350,28 +398,38 @@ export const DetectionPage: React.FC = () => {
         addToast('error', 'Invalid Image File', check.error || 'Unsupported file.');
         return;
       }
+      if (imageObjectUrlRef.current) {
+        URL.revokeObjectURL(imageObjectUrlRef.current);
+      }
       const url = URL.createObjectURL(file);
+      imageObjectUrlRef.current = url;
       setImageFile(file);
       setSelectedImage(url);
       setImageDetections([]);
       setLastViolationResult(null);
+      setLastDetectionMeta(null);
     }
   };
 
   const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      const file = e.target.files[0];
-      const check = await validateUploadedFile(file, 'image');
-      if (!check.valid) {
-        addToast('error', 'Invalid Image File', check.error || 'Unsupported file.');
-        return;
-      }
-      const url = URL.createObjectURL(file);
-      setImageFile(file);
-      setSelectedImage(url);
-      setImageDetections([]);
-      setLastViolationResult(null);
+    const file = e.target.files?.[0];
+    e.currentTarget.value = '';
+    if (!file) return;
+    const check = await validateUploadedFile(file, 'image');
+    if (!check.valid) {
+      addToast('error', 'Invalid Image File', check.error || 'Unsupported file.');
+      return;
     }
+    if (imageObjectUrlRef.current) {
+      URL.revokeObjectURL(imageObjectUrlRef.current);
+    }
+    const url = URL.createObjectURL(file);
+    imageObjectUrlRef.current = url;
+    setImageFile(file);
+    setSelectedImage(url);
+    setImageDetections([]);
+    setLastViolationResult(null);
+    setLastDetectionMeta(null);
   };
 
   // Video Select & Drag/Drop
@@ -381,7 +439,15 @@ export const DetectionPage: React.FC = () => {
       addToast('error', 'Invalid Video File', check.error || 'Unsupported video format.');
       return;
     }
+    if (videoObjectUrlRef.current) {
+      URL.revokeObjectURL(videoObjectUrlRef.current);
+    }
+    if (annotatedVideoUrlRef.current) {
+      URL.revokeObjectURL(annotatedVideoUrlRef.current);
+      annotatedVideoUrlRef.current = null;
+    }
     const url = URL.createObjectURL(file);
+    videoObjectUrlRef.current = url;
     const formatted = formatBytes(file.size);
     const sizeMb = Math.round((file.size / (1024 * 1024)) * 10) / 10;
     setVideoFile(file);
@@ -402,7 +468,7 @@ export const DetectionPage: React.FC = () => {
       addToast(
         'info',
         'Non-MP4 Format Detected',
-        'Render YOLO backend expects standard H.264 MP4. You can also run the Instant Frame Timeline (~2s) which supports all formats.'
+        'YOLO /predict-video expects standard H.264 MP4. You can also run Instant Frame Timeline (~2s) which supports all formats.'
       );
     }
   };
@@ -441,10 +507,21 @@ export const DetectionPage: React.FC = () => {
     }
   };
 
-  // Video Detection via YOLOv8 /predict-video API (Render)
+  // Video Detection via YOLOv8 /predict-video API
   const runYoloVideoDetection = async () => {
     if (!videoFile && !videoSrc) {
       addToast('warning', 'No Video Selected', 'Please upload or choose a video file first.');
+      return;
+    }
+
+    const activeInferenceUrl = detector.getInferenceUrl();
+    if (!activeInferenceUrl) {
+      addToast(
+        'info',
+        'Gemini Vision Mode Active',
+        'Running Instant Frame Timeline across video keyframes using Gemini Vision.'
+      );
+      await processVideoFrames();
       return;
     }
 
@@ -463,6 +540,9 @@ export const DetectionPage: React.FC = () => {
       // If no videoFile object exists yet (e.g. from sample URL), fetch it into a genuine File
       if (!targetFileOrBlob && videoSrc) {
         const resp = await fetch(videoSrc);
+        if (!resp.ok) {
+          throw new Error(`Unable to fetch video source (HTTP ${resp.status}).`);
+        }
         const blob = await resp.blob();
         if (blob.size > 0) {
           targetFileOrBlob = new File([blob], 'inspection_sample.mp4', { type: 'video/mp4' });
@@ -477,19 +557,23 @@ export const DetectionPage: React.FC = () => {
       const formattedSize = formatBytes(targetFileOrBlob.size);
       addToast(
         'info',
-        'YOLOv8 Cloud Video Started',
-        `Sending ${formattedSize} to ${API_URL}/predict-video?confidence=${settings.confidenceThreshold || 0.25}...`
+        'YOLOv8 Video Started',
+        `Sending ${formattedSize} to ${activeInferenceUrl}/predict-video?confidence=${settings.confidenceThreshold || 0.25}...`
       );
 
       const returnedVideoUrl = await detectVideo(
         targetFileOrBlob,
         settings.confidenceThreshold || 0.25,
-        undefined,
+        activeInferenceUrl,
         (progress) => {
           setVideoUploadProgress(progress);
         }
       );
 
+      if (annotatedVideoUrlRef.current) {
+        URL.revokeObjectURL(annotatedVideoUrlRef.current);
+      }
+      annotatedVideoUrlRef.current = returnedVideoUrl;
       setVideoUrl(returnedVideoUrl);
       setShowOriginalVideo(false);
 
@@ -499,8 +583,8 @@ export const DetectionPage: React.FC = () => {
         'Annotated video with detected PPE bounding boxes ready.'
       );
 
-      // Save scan record into database
-      if (currentUser) {
+      // Save scan record into database if autoSaveScans is enabled
+      if (settings.autoSaveScans && currentUser) {
         const scanId = `yolo_video_${Date.now()}`;
         const scan: Scan = {
           id: scanId,
@@ -508,10 +592,12 @@ export const DetectionPage: React.FC = () => {
           userEmail: currentUser.email,
           sourceType: 'video',
           fileName: (targetFileOrBlob as File)?.name || 'video_stream.mp4',
+          zone: selectedZone,
+          cameraId: selectedCamera,
           totalPersons: 1,
           totalViolations: 0,
           compliancePct: 100,
-          detectedClasses: ['worker', 'ppe', 'helmet', 'vest'],
+          detectedClasses: ['annotated_video_stream'],
           createdAt: new Date().toISOString(),
         };
         await repository.saveScan(scan);
@@ -525,7 +611,7 @@ export const DetectionPage: React.FC = () => {
         isFormatErr
           ? 'OpenCV on the server could not open this video. Ensure your file is standard H.264 MP4, or use Instant Frame Timeline (works with all formats).'
           : err.message?.includes('Network error') || err.message?.includes('Failed to fetch')
-          ? 'SafeVision YOLO API on Render is spinning up (~30-50s) or offline. Try again shortly or use Instant Frame Timeline.'
+          ? 'SafeVision YOLO API is waking up or offline. Click "Instant Frame Timeline" for client-side frame analysis.'
           : err.message || 'Error executing video detection'
       );
     } finally {
@@ -553,6 +639,14 @@ export const DetectionPage: React.FC = () => {
     const scanId = `video_scan_${Date.now()}`;
     let cumulativeViolations = 0;
     let totalPersonsSum = 0;
+    let framesAnalyzed = 0;
+    const detectedClassesSet = new Set<string>();
+    let firstTimelineItem: {
+      time: number;
+      dataUrl: string;
+      detections: DetectionBox[];
+      violations: Violation[];
+    } | null = null;
 
     try {
       addToast('info', 'Frame Extractor Running', 'Decoding keyframes across video duration...');
@@ -571,7 +665,11 @@ export const DetectionPage: React.FC = () => {
         },
         onFrame: async (frame, index) => {
           try {
-            const res = await detector.detect(frame.blob, settings.confidenceThreshold);
+            const res = await detector.detect(frame.blob, settings.confidenceThreshold, {
+              signal: abortController.signal,
+            });
+            res.detections.forEach((d) => detectedClassesSet.add(d.class_name));
+
             const evalRes = detector.evaluateViolations(res.detections, settings, {
               scanId,
               fileName: videoFile?.name || 'surveillance_clip.mp4',
@@ -580,26 +678,35 @@ export const DetectionPage: React.FC = () => {
               evidenceImage: frame.dataUrl,
             });
 
+            const taggedViolations = evalRes.violations.map((v) => ({
+              ...v,
+              zone: selectedZone,
+              cameraId: selectedCamera,
+            }));
+
             const newItem = {
               time: Math.round(frame.time),
               frameBlob: frame.blob,
               dataUrl: frame.dataUrl,
               detections: res.detections,
-              violations: evalRes.violations,
+              violations: taggedViolations,
               compliancePct: evalRes.compliancePct,
             };
 
-            setVideoTimeline((prev) => {
-              const updated = [...prev, newItem].sort((a, b) => a.time - b.time);
-              if (index === 0) setSelectedTimelineItem(newItem);
-              return updated;
-            });
+            setVideoTimeline((prev) => [...prev, newItem].sort((a, b) => a.time - b.time));
+            if (index === 0 && !firstTimelineItem) {
+              firstTimelineItem = newItem;
+              setSelectedTimelineItem(newItem);
+            }
 
-            cumulativeViolations += evalRes.violations.length;
+            framesAnalyzed += 1;
+            cumulativeViolations += taggedViolations.length;
             totalPersonsSum += evalRes.totalPersons;
 
-            for (const v of evalRes.violations) {
-              await repository.saveViolation(v);
+            if (settings.autoSaveScans) {
+              for (const v of taggedViolations) {
+                await repository.saveViolation(v);
+              }
             }
           } catch (err: any) {
             console.warn(`Detection warning at ${frame.time}s:`, err);
@@ -619,17 +726,25 @@ export const DetectionPage: React.FC = () => {
       });
 
       if (!abortController.signal.aborted) {
-        if (currentUser) {
+        const avgPersonsPerFrame = Math.max(1, Math.round(totalPersonsSum / Math.max(1, framesAnalyzed)));
+        const compliancePct =
+          cumulativeViolations === 0
+            ? 100
+            : Math.max(15, Math.round(Math.max(0, 1 - cumulativeViolations / (Math.max(1, totalPersonsSum) * 2)) * 100));
+
+        if (settings.autoSaveScans && currentUser) {
           const videoScan: Scan = {
             id: scanId,
             userId: currentUser.id,
             userEmail: currentUser.email,
             sourceType: 'video',
             fileName: videoFile?.name || 'surveillance_clip.mp4',
-            totalPersons: Math.max(1, Math.round(totalPersonsSum / Math.max(1, maxKeyFrames))),
+            zone: selectedZone,
+            cameraId: selectedCamera,
+            totalPersons: avgPersonsPerFrame,
             totalViolations: cumulativeViolations,
-            compliancePct: Math.max(20, 100 - cumulativeViolations * 15),
-            detectedClasses: ['worker', 'ppe'],
+            compliancePct,
+            detectedClasses: detectedClassesSet.size > 0 ? Array.from(detectedClassesSet) : ['no-detections'],
             createdAt: new Date().toISOString(),
           };
           await repository.saveScan(videoScan);
@@ -638,7 +753,7 @@ export const DetectionPage: React.FC = () => {
         addToast(
           cumulativeViolations > 0 ? 'alert' : 'success',
           cumulativeViolations > 0 ? `Video Audit: ${cumulativeViolations} Violation(s)` : 'Video Audit Clean',
-          `All sampled frames analyzed successfully.`
+          `All ${framesAnalyzed} sampled frames analyzed successfully.`
         );
       }
     } catch (err: any) {
@@ -667,7 +782,37 @@ export const DetectionPage: React.FC = () => {
         </div>
 
         {/* Tab switch & Settings toggle */}
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {/* Site Zone & Camera Selector */}
+          <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-xs">
+            <MapPin className="w-3.5 h-3.5 text-cyan-400" />
+            <select
+              aria-label="Inspection Zone"
+              value={selectedZone}
+              onChange={(e) => setSelectedZone(e.target.value as 'A' | 'B' | 'C' | 'D')}
+              className="bg-transparent text-cyan-400 font-semibold focus:outline-none cursor-pointer"
+            >
+              <option value="A">Zone A</option>
+              <option value="B">Zone B</option>
+              <option value="C">Zone C</option>
+              <option value="D">Zone D</option>
+            </select>
+            <span className="text-slate-600">|</span>
+            <Camera className="w-3.5 h-3.5 text-emerald-400" />
+            <select
+              aria-label="Inspection Camera"
+              value={selectedCamera}
+              onChange={(e) => setSelectedCamera(e.target.value)}
+              className="bg-transparent text-emerald-400 font-mono font-semibold focus:outline-none cursor-pointer"
+            >
+              {['CAM-01', 'CAM-02', 'CAM-03', 'CAM-04', 'CAM-05', 'CAM-06'].map((cam) => (
+                <option key={cam} value={cam}>
+                  {cam}
+                </option>
+              ))}
+            </select>
+          </div>
+
           <div className="flex p-1 bg-slate-900 border border-slate-800 rounded-xl">
             <button
               onClick={() => setActiveTab('image')}
@@ -1067,10 +1212,16 @@ export const DetectionPage: React.FC = () => {
                         <button
                           key={sample.name}
                           onClick={() => {
+                            if (imageObjectUrlRef.current) {
+                              URL.revokeObjectURL(imageObjectUrlRef.current);
+                              imageObjectUrlRef.current = null;
+                            }
                             setSelectedImage(sample.url);
                             setImageFile(null);
+                            setSelectedPresetName(sample.name.toLowerCase().replace(/[^a-z0-9]+/g, '_') + '.jpg');
                             setImageDetections([]);
                             setLastViolationResult(null);
+                            setLastDetectionMeta(null);
                           }}
                           className="text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-mono transition-colors"
                         >
@@ -1097,7 +1248,7 @@ export const DetectionPage: React.FC = () => {
 
                       <button
                         disabled={detectingImage}
-                        onClick={() => runImageDetection(imageFile || selectedImage!)}
+                        onClick={() => runImageDetection(imageFile || selectedImage!, imageFile?.name || selectedPresetName)}
                         className="px-5 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 disabled:opacity-50 text-slate-950 text-xs font-extrabold shadow-lg shadow-amber-500/20 flex items-center gap-2 transition-all hover:scale-105"
                       >
                         {detectingImage ? (
@@ -1143,6 +1294,20 @@ export const DetectionPage: React.FC = () => {
                   {imageDetections.length} Detected
                 </span>
               </div>
+
+              {lastDetectionMeta?.source && (
+                <div className="p-2.5 rounded-xl bg-slate-950/80 border border-slate-800 text-[11px] space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400">Active Engine:</span>
+                    <span className="px-2 py-0.5 rounded font-mono font-bold bg-blue-500/15 text-blue-400 border border-blue-500/30">
+                      {lastDetectionMeta.source}
+                    </span>
+                  </div>
+                  {lastDetectionMeta.warning && (
+                    <p className="text-amber-400 leading-snug">{lastDetectionMeta.warning}</p>
+                  )}
+                </div>
+              )}
 
               {/* Class Filter Tags */}
               {imageDetections.length > 0 && (
@@ -1304,6 +1469,10 @@ export const DetectionPage: React.FC = () => {
                         ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
                         : serverHealth === 'waking'
                         ? 'bg-amber-500/10 border-amber-500/30 text-amber-400'
+                        : serverHealth === 'offline'
+                        ? 'bg-rose-500/10 border-rose-500/30 text-rose-400'
+                        : serverHealth === 'gemini'
+                        ? 'bg-violet-500/10 border-violet-500/30 text-violet-400'
                         : 'bg-slate-800 border-slate-700 text-slate-400'
                     }`}
                   >
@@ -1313,13 +1482,21 @@ export const DetectionPage: React.FC = () => {
                           ? 'bg-emerald-400 animate-pulse'
                           : serverHealth === 'waking'
                           ? 'bg-amber-400 animate-ping'
+                          : serverHealth === 'offline'
+                          ? 'bg-rose-400'
+                          : serverHealth === 'gemini'
+                          ? 'bg-violet-400'
                           : 'bg-slate-500'
                       }`}
                     />
                     {serverHealth === 'online'
-                      ? 'Online (Render)'
+                      ? 'Online (YOLOv8 API)'
                       : serverHealth === 'waking'
                       ? 'Waking Up (~30-50s)'
+                      : serverHealth === 'offline'
+                      ? 'Offline (Frame Timeline Ready)'
+                      : serverHealth === 'gemini'
+                      ? 'Gemini Vision Mode'
                       : 'Checking...'}
                   </span>
                 </div>
@@ -1334,8 +1511,10 @@ export const DetectionPage: React.FC = () => {
                     accept="video/*"
                     className="hidden"
                     onChange={(e) => {
-                      if (e.target.files && e.target.files[0]) {
-                        handleVideoSelect(e.target.files[0]);
+                      const file = e.target.files?.[0];
+                      e.currentTarget.value = '';
+                      if (file) {
+                        handleVideoSelect(file);
                       }
                     }}
                   />
@@ -1435,7 +1614,7 @@ export const DetectionPage: React.FC = () => {
                         YOLOv8 Annotated Video Stream Ready
                       </span>
                       <span className="text-[11px] text-slate-400">
-                        Inference rendered via {API_URL}/predict-video
+                        Inference rendered via {(detector.getInferenceUrl() || 'Gemini Vision')}/predict-video
                       </span>
                     </div>
                   </div>
@@ -1484,7 +1663,7 @@ export const DetectionPage: React.FC = () => {
                       <span className="flex items-center gap-2 font-bold text-amber-400">
                         <div className="w-3.5 h-3.5 border-2 border-amber-400 border-t-transparent rounded-full animate-spin" />
                         {videoUploadProgress?.stage === 'processing'
-                          ? 'AI YOLOv8 Processing on Render...'
+                          ? 'AI YOLOv8 Processing on Server...'
                           : `Uploading Video (${videoUploadProgress?.percent || 5}%)...`}
                       </span>
                       <span className="text-slate-400 text-[11px]">
@@ -1515,7 +1694,9 @@ export const DetectionPage: React.FC = () => {
                           ? `${videoUploadProgress.loadedMb} MB / ${videoUploadProgress.totalMb} MB`
                           : 'Sending stream to SafeVision YOLO API...'}
                       </span>
-                      <span className="text-slate-400">{API_URL.replace('https://', '')}</span>
+                      <span className="text-slate-400">
+                        {(detector.getInferenceUrl() || 'gemini-vision').replace(/^https?:\/\//, '')}
+                      </span>
                     </div>
                   </div>
                 )}

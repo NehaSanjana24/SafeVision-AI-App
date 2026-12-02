@@ -27,6 +27,7 @@ import {
   MapPin,
   Camera,
   ArrowUpDown,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { FalsePositiveModal, FalsePositiveTarget } from '../components/detection/FalsePositiveModal';
 import { PolicyDrawer } from '../components/knowledge/PolicyDrawer';
@@ -45,9 +46,11 @@ import {
   resolveViolationSeverity,
   buildViolationsCSV,
 } from '../utils/violationFilters';
+import { compileReportData, exportReportToPDF, exportViolationsToExcel, downloadBlob } from '../utils/reports';
+import { computeAllZonesRisk } from '../utils/risk';
 
 export const AlertsPage: React.FC = () => {
-  const { isAdmin } = useAuth();
+  const { currentUser, isAdmin } = useAuth();
   const { addToast } = useToast();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -60,6 +63,8 @@ export const AlertsPage: React.FC = () => {
   const [violations, setViolations] = useState<Violation[]>([]);
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [loading, setLoading] = useState(true);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [exportingExcel, setExportingExcel] = useState(false);
 
   // Violation Search & Multi-Criteria Filters (URL synced)
   const [filters, setFilters] = useState<ViolationFilterCriteria>(() =>
@@ -262,15 +267,81 @@ export const AlertsPage: React.FC = () => {
     if (filtered.length === 0) return;
     const csv = buildViolationsCSV(filtered);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', `SafeVision_Violations_${Date.now()}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, `SafeVision_Violations_${Date.now()}.csv`);
     addToast('success', 'CSV Exported', `Exported ${filtered.length} matching safety violation records.`);
+  };
+
+  const handleExportFilteredExcel = async () => {
+    if (filtered.length === 0) return;
+    setExportingExcel(true);
+    try {
+      const excelBlob = await exportViolationsToExcel(filtered);
+      downloadBlob(excelBlob, `SafeVision_Violations_${Date.now()}.xlsx`);
+      addToast('success', 'Excel Exported', `Exported ${filtered.length} matching records to .xlsx.`);
+    } catch (err: any) {
+      addToast('error', 'Excel Export Failed', err?.message || 'Unable to generate Excel file.');
+    } finally {
+      setExportingExcel(false);
+    }
+  };
+
+  const handleExportFilteredPDF = async () => {
+    if (filtered.length === 0) return;
+    setExportingPdf(true);
+    addToast('info', 'Generating Safety PDF...', `Compiling PDF report for ${filtered.length} filtered records.`);
+    try {
+      const [allScans, allActions] = await Promise.all([
+        repository.getAllScans(),
+        repository.getAllCorrectiveActions(),
+      ]);
+      const matchedScanIds = new Set(filtered.map((v) => v.scanId));
+      const scopedScans = allScans.filter((s) => matchedScanIds.has(s.id));
+      const settings = repository.getSettings();
+      const zoneRisks = computeAllZonesRisk({
+        violations: filtered,
+        scans: scopedScans,
+        incidents,
+        priorViolations: [],
+        weights: settings.riskWeights,
+      });
+
+      const reportZones: ('A' | 'B' | 'C' | 'D')[] =
+        filters.zone !== 'all' ? [filters.zone as 'A' | 'B' | 'C' | 'D'] : ['A', 'B', 'C', 'D'];
+      const reportRange = filters.dateRange === 'all' ? '90d' : filters.dateRange;
+
+      const compiled = compileReportData({
+        type: filters.zone !== 'all' ? 'zone_report' : 'daily_safety_summary',
+        parameters: {
+          dateRange: reportRange,
+          startDate: filters.startDate || undefined,
+          endDate: filters.endDate || undefined,
+          zones: reportZones,
+          cameras:
+            filters.cameraId !== 'all'
+              ? [filters.cameraId]
+              : ['CAM-01', 'CAM-02', 'CAM-03', 'CAM-04', 'CAM-05', 'CAM-06'],
+          includeEvidenceThumbnails: true,
+          maxThumbnails: 6,
+          includeAINarrative: true,
+          includePolicyReferences: true,
+          language: 'en',
+        },
+        scans: scopedScans,
+        violations: filtered,
+        incidents,
+        actions: allActions,
+        zoneRisks,
+        userEmail: currentUser?.email || 'safety.lead@safevision.ai',
+      });
+
+      const pdfBlob = await exportReportToPDF(compiled);
+      downloadBlob(pdfBlob, `${compiled.reportId}_filtered_safety_violations.pdf`);
+      addToast('success', 'Safety PDF Downloaded', `Exported PDF report for ${filtered.length} safety records.`);
+    } catch (err: any) {
+      addToast('error', 'PDF Export Failed', err?.message || 'Unable to generate safety PDF.');
+    } finally {
+      setExportingPdf(false);
+    }
   };
 
   const activeFilterChips = useMemo(() => {
@@ -485,6 +556,30 @@ export const AlertsPage: React.FC = () => {
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span className="hidden sm:inline">Export CSV</span>
+                </button>
+
+                {/* Export Filtered Excel */}
+                <button
+                  type="button"
+                  disabled={filtered.length === 0 || exportingExcel}
+                  onClick={handleExportFilteredExcel}
+                  title="Export currently filtered violation records as Excel (.xlsx)"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-700 hover:from-teal-500 hover:to-emerald-600 disabled:opacity-40 text-yellow-200 font-bold shadow-sm transition-colors cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">{exportingExcel ? 'Exporting...' : 'Excel (.xlsx)'}</span>
+                </button>
+
+                {/* Export Filtered Safety PDF */}
+                <button
+                  type="button"
+                  disabled={filtered.length === 0 || exportingPdf}
+                  onClick={handleExportFilteredPDF}
+                  title="Generate and download a PDF safety report for the filtered violation records"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-blue-700 hover:from-emerald-500 hover:to-blue-600 disabled:opacity-40 text-yellow-200 font-bold shadow-sm transition-colors cursor-pointer"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>{exportingPdf ? 'Generating...' : 'Download PDF'}</span>
                 </button>
               </div>
             </div>

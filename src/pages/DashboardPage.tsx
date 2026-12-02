@@ -38,9 +38,20 @@ import {
   Layers,
   Workflow,
   ExternalLink,
+  FileText,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { KPICards, DEMO_KPI_DATA } from '../components/dashboard/KPICards';
 import { useTheme } from '../context/ThemeContext';
+import { useAuth } from '../context/AuthContext';
+import {
+  compileReportData,
+  exportReportToPDF,
+  exportReportToExcel,
+  preventCSVInjection,
+  downloadBlob,
+} from '../utils/reports';
+import { computeAllZonesRisk } from '../utils/risk';
 
 const DARK_COLORS = ['#f87171', '#fbbf24', '#34d399', '#60a5fa', '#a78bfa', '#22d3ee', '#fb923c', '#f472b6'];
 const LIGHT_COLORS = ['#dc2626', '#d97706', '#059669', '#2563eb', '#7c3aed', '#0891b2', '#ea580c', '#db2777'];
@@ -61,11 +72,14 @@ export const DashboardPage: React.FC = () => {
   };
 
   const navigate = useNavigate();
+  const { currentUser } = useAuth();
   const axisColor = isLight ? '#475569' : '#9aa8bc';
   const [scans, setScans] = useState<Scan[]>([]);
   const [violations, setViolations] = useState<Violation[]>([]);
   const [openIncidentsCount, setOpenIncidentsCount] = useState<number>(0);
   const [loading, setLoading] = useState(true);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [exportingExcel, setExportingExcel] = useState(false);
 
   // Filters
   const [dateRange, setDateRange] = useState<'7d' | '14d' | '30d' | 'all'>('30d');
@@ -287,26 +301,103 @@ export const DashboardPage: React.FC = () => {
 
   // Export CSV of recent scans
   const handleExportCSV = () => {
-    if (tableData.length === 0) return;
+    if (tableData.length === 0) {
+      addToast('warning', 'No Scans to Export', 'Run a detection scan or load sample data first.');
+      return;
+    }
     const headers = ['Scan ID', 'File Name', 'Source Type', 'Total Persons', 'Total Violations', 'Compliance %', 'Created At'];
     const rows = tableData.map((s) => [
-      s.id,
-      `"${s.fileName}"`,
-      s.sourceType,
-      s.totalPersons,
-      s.totalViolations,
-      s.compliancePct,
-      `"${new Date(s.createdAt).toLocaleString()}"`,
+      preventCSVInjection(s.id),
+      preventCSVInjection(s.fileName),
+      preventCSVInjection(s.sourceType),
+      preventCSVInjection(s.totalPersons),
+      preventCSVInjection(s.totalViolations),
+      preventCSVInjection(s.compliancePct),
+      preventCSVInjection(new Date(s.createdAt).toLocaleString()),
     ]);
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `SafeVision_PPE_Scans_${Date.now()}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const csvContent = [headers.map(preventCSVInjection).join(','), ...rows.map((e) => e.join(','))].join('\r\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    downloadBlob(blob, `SafeVision_PPE_Scans_${Date.now()}.csv`);
     addToast('success', 'CSV Exported', 'Telemetry scan records downloaded.');
+  };
+
+  const buildDashboardCompiledReport = async () => {
+    const [allIncidents, allActions] = await Promise.all([
+      repository.getAllIncidents(),
+      repository.getAllCorrectiveActions(),
+    ]);
+    const settings = repository.getSettings();
+    const zoneRisks = computeAllZonesRisk({
+      violations: filteredViolations,
+      scans: filteredScans,
+      incidents: allIncidents,
+      priorViolations: [],
+      weights: settings.riskWeights,
+    });
+
+    const reportRange = dateRange === 'all' ? '90d' : dateRange === '14d' ? '30d' : dateRange;
+    return compileReportData({
+      type: 'executive_summary',
+      parameters: {
+        dateRange: reportRange,
+        zones: ['A', 'B', 'C', 'D'],
+        cameras: ['CAM-01', 'CAM-02', 'CAM-03', 'CAM-04', 'CAM-05', 'CAM-06'],
+        includeEvidenceThumbnails: true,
+        maxThumbnails: 6,
+        includeAINarrative: true,
+        includePolicyReferences: true,
+        language: 'en',
+      },
+      scans: filteredScans,
+      violations: filteredViolations,
+      incidents: allIncidents,
+      actions: allActions,
+      zoneRisks,
+      userEmail: currentUser?.email || 'safety.lead@safevision.ai',
+    });
+  };
+
+  const handleDownloadSafetyPDF = async () => {
+    setExportingPdf(true);
+    addToast('info', 'Generating Safety PDF...', 'Compiling workplace compliance, incidents, and violation records.');
+    try {
+      const compiled = await buildDashboardCompiledReport();
+      const pdfBlob = await exportReportToPDF(compiled);
+      await repository.saveReport({
+        id: compiled.reportId,
+        type: compiled.type,
+        title: compiled.title,
+        parameters: compiled.parameters,
+        summary: compiled.aiNarrative.executiveSummary.slice(0, 200),
+        createdBy: compiled.generatedBy,
+        createdAt: compiled.generatedAt,
+        pdfBlobId: compiled.reportId,
+        status: 'generated',
+        reportData: compiled,
+      });
+      await repository.saveReportBlob(compiled.reportId, pdfBlob);
+      downloadBlob(pdfBlob, `${compiled.reportId}_workplace_safety_report.pdf`);
+      addToast('success', 'Safety PDF Downloaded', `Report ${compiled.reportId} saved & downloaded.`);
+    } catch (err: any) {
+      addToast('error', 'PDF Export Failed', err?.message || 'Unable to generate safety PDF.');
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
+  const handleExportExcel = async () => {
+    setExportingExcel(true);
+    addToast('info', 'Generating Excel Report...', 'Building workplace safety & KPI workbook (.xlsx).');
+    try {
+      const compiled = await buildDashboardCompiledReport();
+      const excelBlob = await exportReportToExcel(compiled);
+      downloadBlob(excelBlob, `${compiled.reportId}_workplace_safety_report.xlsx`);
+      addToast('success', 'Excel Report Downloaded', `Workbook ${compiled.reportId}.xlsx downloaded.`);
+    } catch (err: any) {
+      addToast('error', 'Excel Export Failed', err?.message || 'Unable to generate Excel report.');
+    } finally {
+      setExportingExcel(false);
+    }
   };
 
   return (
@@ -333,11 +424,32 @@ export const DashboardPage: React.FC = () => {
           </button>
 
           <button
+            type="button"
             onClick={handleExportCSV}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-800 text-xs font-semibold transition-colors"
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-800 text-xs font-semibold transition-colors cursor-pointer"
           >
             <Download className="w-3.5 h-3.5 text-amber-400" />
             <span className="hidden sm:inline">Export CSV</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={exportingExcel || loading}
+            onClick={handleExportExcel}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-700 hover:from-teal-500 hover:to-emerald-600 disabled:opacity-50 text-yellow-200 text-xs font-bold shadow-md shadow-teal-500/15 transition-colors cursor-pointer"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" />
+            <span>{exportingExcel ? 'Exporting Excel...' : 'Export Excel'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={exportingPdf || loading}
+            onClick={handleDownloadSafetyPDF}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-blue-700 hover:from-emerald-500 hover:to-blue-600 disabled:opacity-50 text-yellow-200 text-xs font-bold shadow-md shadow-emerald-500/15 transition-colors cursor-pointer"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>{exportingPdf ? 'Generating PDF...' : 'Download Safety PDF'}</span>
           </button>
         </div>
       </div>

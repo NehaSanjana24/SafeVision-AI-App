@@ -71,3 +71,7 @@ export function setCachedDetection(key: string, result: DetectionResult): void {
   }
   detectionCache.set(key, result);
 }
+
+export function clearDetectionCache(): void {
+  detectionCache.clear();
+}

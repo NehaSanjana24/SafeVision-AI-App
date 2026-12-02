@@ -5,10 +5,12 @@ import { MemoryRouter } from 'react-router-dom';
 import { AuthProvider } from '../../context/AuthContext';
 import { ToastProvider } from '../../context/ToastContext';
 import { NotificationProvider } from '../../context/NotificationContext';
+import { ThemeProvider } from '../../context/ThemeContext';
 import { LoginPage } from '../../pages/LoginPage';
 import { Sidebar } from '../layout/Sidebar';
 import { SettingsPage } from '../../pages/SettingsPage';
 import { AlertsPage } from '../../pages/AlertsPage';
+import { ReportsPage } from '../../pages/ReportsPage';
 import { KPICards } from '../dashboard/KPICards';
 import { authService } from '../../services/auth';
 import { repository } from '../../services/storage';
@@ -16,11 +18,13 @@ import { repository } from '../../services/storage';
 const renderWithProviders = (ui: React.ReactElement, initialRoute = '/') => {
   return render(
     <MemoryRouter initialEntries={[initialRoute]}>
-      <AuthProvider>
-        <ToastProvider>
-          <NotificationProvider>{ui}</NotificationProvider>
-        </ToastProvider>
-      </AuthProvider>
+      <ThemeProvider>
+        <AuthProvider>
+          <ToastProvider>
+            <NotificationProvider>{ui}</NotificationProvider>
+          </ToastProvider>
+        </AuthProvider>
+      </ThemeProvider>
     </MemoryRouter>
   );
 };
@@ -160,5 +164,15 @@ describe('UI Component & RBAC Integration Tests', () => {
     fireEvent.click(screen.getByRole('button', { name: /Reset All Filters/i }));
     expect(screen.getByText('crane_zone_a.jpg')).toBeTruthy();
     expect(screen.getByText('dock_zone_b.mp4')).toBeTruthy();
+  });
+
+  it('renders ReportsPage with workplace safety preview and downloadable PDF buttons', async () => {
+    renderWithProviders(<ReportsPage />, '/reports');
+
+    await waitFor(() => {
+      expect(screen.getByText(/Compliance & Safety Reports/i)).toBeTruthy();
+      expect(screen.getByRole('button', { name: /Download Summary PDF/i })).toBeTruthy();
+      expect(screen.getByRole('button', { name: /Download PDF Dossier \(A4\)/i })).toBeTruthy();
+    });
   });
 });

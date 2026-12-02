@@ -40,6 +40,8 @@ import {
   exportReportToPDF,
   exportSummarizedCompliancePDF,
   exportReportToCSV,
+  exportReportToExcel,
+  downloadBlob,
   CompiledReportData,
 } from '../utils/reports';
 import { computeAllZonesRisk } from '../utils/risk';
@@ -59,6 +61,7 @@ export const ReportsPage: React.FC = () => {
   const [regeneratingAI, setRegeneratingAI] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [exportingSummaryPdf, setExportingSummaryPdf] = useState(false);
+  const [exportingExcel, setExportingExcel] = useState(false);
 
   // Repository data
   const [scans, setScans] = useState<Scan[]>([]);
@@ -191,6 +194,16 @@ export const ReportsPage: React.FC = () => {
     loadBaseData();
   }, [currentUser?.id]);
 
+  // Keep preview automatically synced whenever report template or parameters change
+  const updateReportParams = (patch: Partial<ReportParameters>, typeOverride?: ReportType) => {
+    const nextType = typeOverride ?? selectedType;
+    const nextParams = { ...params, ...patch };
+    setParams(nextParams);
+    if (!loading) {
+      generateReportInstance(nextType, nextParams);
+    }
+  };
+
   const handleGenerate = () => {
     setGenerating(true);
     setTimeout(() => {
@@ -267,14 +280,7 @@ export const ReportsPage: React.FC = () => {
   };
 
   const triggerDownload = (blob: Blob, filename: string) => {
-    const blobUrl = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = blobUrl;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(blobUrl);
+    downloadBlob(blob, filename);
   };
 
   const handleExportPDF = async () => {
@@ -407,6 +413,34 @@ export const ReportsPage: React.FC = () => {
     addToast('success', 'JSON Exported', 'Structured JSON schema downloaded.');
   };
 
+  const handleExportExcel = async () => {
+    if (!currentReport) return;
+    setExportingExcel(true);
+    addToast('info', 'Generating Excel Workbook...', 'Building multi-sheet .xlsx safety compliance report.');
+    try {
+      const updatedReport: CompiledReportData = {
+        ...currentReport,
+        aiReviewedBy: isReviewed ? currentUser?.name || currentUser?.email || 'Safety Lead' : undefined,
+        aiNarrative: {
+          ...currentReport.aiNarrative,
+          executiveSummary: editableSummary,
+        },
+      };
+      const excelBlob = await exportReportToExcel(updatedReport);
+      triggerDownload(excelBlob, `${updatedReport.reportId}_safety_report.xlsx`);
+      addToast(
+        'success',
+        'Excel Workbook Downloaded',
+        `Multi-sheet .xlsx workbook (${updatedReport.reportId}) downloaded.`
+      );
+    } catch (err: any) {
+      console.error('Excel export error:', err);
+      addToast('error', 'Excel Export Failed', err.message || 'Unable to generate Excel workbook');
+    } finally {
+      setExportingExcel(false);
+    }
+  };
+
   const handleCreateSchedule = async () => {
     const nextDate = new Date();
     if (scheduleFreq === 'daily') nextDate.setDate(nextDate.getDate() + 1);
@@ -528,7 +562,7 @@ export const ReportsPage: React.FC = () => {
               </span>
             </h1>
             <p className="text-xs text-cyan-400">
-              OSHA-aligned A4 PDF dossiers, summarized compliance statistics PDF, chart snapshots, CSV/JSON exports, and scheduled runs
+              OSHA-aligned A4 PDF dossiers, summarized compliance statistics PDF, Excel (.xlsx) workbooks, CSV/JSON exports, and scheduled runs
             </p>
           </div>
         </div>
@@ -609,7 +643,7 @@ export const ReportsPage: React.FC = () => {
                 <select
                   aria-label="Report timeframe"
                   value={params.dateRange}
-                  onChange={(e) => setParams({ ...params, dateRange: e.target.value as any })}
+                  onChange={(e) => updateReportParams({ dateRange: e.target.value as any })}
                   className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200"
                 >
                   <option value="today">Today</option>
@@ -625,14 +659,14 @@ export const ReportsPage: React.FC = () => {
                   <input
                     type="date"
                     value={params.startDate || ''}
-                    onChange={(e) => setParams({ ...params, startDate: e.target.value })}
+                    onChange={(e) => updateReportParams({ startDate: e.target.value })}
                     className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-slate-200"
                   />
                   <span className="text-slate-500">→</span>
                   <input
                     type="date"
                     value={params.endDate || ''}
-                    onChange={(e) => setParams({ ...params, endDate: e.target.value })}
+                    onChange={(e) => updateReportParams({ endDate: e.target.value })}
                     className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-slate-200"
                   />
                 </div>
@@ -652,10 +686,10 @@ export const ReportsPage: React.FC = () => {
                         checked={checked}
                         onChange={() => {
                           if (selectedType === 'zone_report') {
-                            setParams({ ...params, zones: [z] });
+                            updateReportParams({ zones: [z] });
                           } else {
                             const next = checked ? params.zones.filter((item) => item !== z) : [...params.zones, z];
-                            setParams({ ...params, zones: next.length > 0 ? next : ['A'] });
+                            updateReportParams({ zones: next.length > 0 ? next : ['A'] });
                           }
                         }}
                         className="accent-amber-500"
@@ -671,7 +705,7 @@ export const ReportsPage: React.FC = () => {
                 <select
                   aria-label="Report language"
                   value={params.language}
-                  onChange={(e) => setParams({ ...params, language: e.target.value as 'en' | 'es' })}
+                  onChange={(e) => updateReportParams({ language: e.target.value as 'en' | 'es' })}
                   className="px-2 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200"
                 >
                   <option value="en">English (EN)</option>
@@ -687,7 +721,7 @@ export const ReportsPage: React.FC = () => {
                   <select
                     aria-label="Target incident"
                     value={params.incidentId || ''}
-                    onChange={(e) => setParams({ ...params, incidentId: e.target.value || undefined })}
+                    onChange={(e) => updateReportParams({ incidentId: e.target.value || undefined })}
                     className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 max-w-xs"
                   >
                     <option value="">All Incidents in Window</option>
@@ -704,7 +738,7 @@ export const ReportsPage: React.FC = () => {
                 <input
                   type="checkbox"
                   checked={params.includeEvidenceThumbnails}
-                  onChange={(e) => setParams({ ...params, includeEvidenceThumbnails: e.target.checked })}
+                  onChange={(e) => updateReportParams({ includeEvidenceThumbnails: e.target.checked })}
                   className="accent-amber-500 rounded"
                 />
                 <span>Include Evidence Frames</span>
@@ -719,7 +753,7 @@ export const ReportsPage: React.FC = () => {
                     max={12}
                     value={params.maxThumbnails}
                     onChange={(e) =>
-                      setParams({ ...params, maxThumbnails: Math.min(12, Math.max(0, Number(e.target.value))) })
+                      updateReportParams({ maxThumbnails: Math.min(12, Math.max(0, Number(e.target.value))) })
                     }
                     className="w-14 px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 font-mono"
                   />
@@ -730,7 +764,7 @@ export const ReportsPage: React.FC = () => {
                 <input
                   type="checkbox"
                   checked={params.includeAINarrative}
-                  onChange={(e) => setParams({ ...params, includeAINarrative: e.target.checked })}
+                  onChange={(e) => updateReportParams({ includeAINarrative: e.target.checked })}
                   className="accent-amber-500 rounded"
                 />
                 <span>AI Narrative</span>
@@ -740,7 +774,7 @@ export const ReportsPage: React.FC = () => {
                 <input
                   type="checkbox"
                   checked={params.includePolicyReferences}
-                  onChange={(e) => setParams({ ...params, includePolicyReferences: e.target.checked })}
+                  onChange={(e) => updateReportParams({ includePolicyReferences: e.target.checked })}
                   className="accent-amber-500 rounded"
                 />
                 <span>OSHA / Policy Refs</span>
@@ -770,6 +804,17 @@ export const ReportsPage: React.FC = () => {
               >
                 <FileSpreadsheet className="w-3.5 h-3.5 text-amber-400" />
                 <span>CSV</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleExportExcel}
+                disabled={exportingExcel || !currentReport}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-700 hover:from-teal-500 hover:to-emerald-600 text-yellow-200 font-bold shadow-sm cursor-pointer disabled:opacity-50"
+                title="Download multi-sheet Excel (.xlsx) safety compliance workbook"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>{exportingExcel ? 'Exporting Excel...' : 'Download Excel (.xlsx)'}</span>
               </button>
 
               <button
@@ -991,6 +1036,77 @@ export const ReportsPage: React.FC = () => {
                   </table>
                 </div>
               </div>
+
+              {/* Violation Breakdown & OSHA Standards */}
+              <div className="space-y-3">
+                <h3 className="text-sm font-bold text-slate-200 uppercase tracking-wide">
+                  {currentReport.sectionLabels.violationBreakdown}
+                </h3>
+                <div className="overflow-x-auto rounded-xl border border-slate-800">
+                  <table className="w-full text-left text-xs text-slate-300">
+                    <thead className="bg-slate-900 text-slate-400 font-bold uppercase text-[10px] border-b border-slate-800">
+                      <tr>
+                        <th className="py-2.5 px-3">Violation Class</th>
+                        <th className="py-2.5 px-2">Count</th>
+                        <th className="py-2.5 px-2">OSHA / ANSI Standard</th>
+                        <th className="py-2.5 px-2">Risk</th>
+                        <th className="py-2.5 px-2">Required PPE</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60">
+                      {currentReport.violationBreakdown.length > 0 ? (
+                        currentReport.violationBreakdown.map((vb) => (
+                          <tr key={vb.classType}>
+                            <td className="py-2.5 px-3 font-bold text-rose-400">{vb.classType}</td>
+                            <td className="py-2.5 px-2 font-mono text-amber-400">{vb.count}</td>
+                            <td className="py-2.5 px-2 font-mono text-cyan-400">{vb.oshaStandard}</td>
+                            <td className="py-2.5 px-2 font-mono">{vb.riskRating}</td>
+                            <td className="py-2.5 px-2 text-slate-300">{vb.requiredPPE}</td>
+                          </tr>
+                        ))
+                      ) : (
+                        <tr>
+                          <td colSpan={5} className="py-3 px-3 text-slate-500 text-center">
+                            No validated violations in selected scope.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Observations & Recommendations */}
+              {(currentReport.aiNarrative.keyObservations.length > 0 ||
+                currentReport.aiNarrative.correctiveRecommendations.length > 0) && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                  {currentReport.aiNarrative.keyObservations.length > 0 && (
+                    <div className="p-4 rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
+                      <div className="font-bold text-blue-400 uppercase">
+                        {currentReport.sectionLabels.observations}
+                      </div>
+                      <ul className="space-y-1 text-slate-300 list-disc pl-4">
+                        {currentReport.aiNarrative.keyObservations.map((obs, idx) => (
+                          <li key={idx}>{obs}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {currentReport.aiNarrative.correctiveRecommendations.length > 0 && (
+                    <div className="p-4 rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
+                      <div className="font-bold text-emerald-400 uppercase">
+                        {currentReport.sectionLabels.recommendations}
+                      </div>
+                      <ul className="space-y-1 text-slate-300 list-disc pl-4">
+                        {currentReport.aiNarrative.correctiveRecommendations.map((rec, idx) => (
+                          <li key={idx}>{rec}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Policy Citations */}
               {currentReport.policyCitations.length > 0 && (

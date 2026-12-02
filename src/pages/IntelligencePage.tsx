@@ -24,6 +24,7 @@ import {
   Edit3,
   Cpu,
   BookOpen,
+  Download,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -62,6 +63,7 @@ import {
 import { computeIntelligenceOffloaded } from '../utils/analyticsWorkerClient';
 import { computeIntelligenceBundle } from '../workers/analytics.worker';
 import { getRiskBandColor, RiskBand, DEFAULT_RISK_WEIGHTS } from '../utils/risk';
+import { compileReportData, exportReportToPDF, downloadBlob } from '../utils/reports';
 
 const DARK_ZONE_COLORS: Record<'A' | 'B' | 'C' | 'D', string> = {
   A: '#fbbf24',
@@ -174,6 +176,7 @@ export const IntelligencePage: React.FC = () => {
   // Grounded Insights state
   const [showDataPayload, setShowDataPayload] = useState(false);
   const [generatingInsights, setGeneratingInsights] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
   const [insights, setInsights] = useState<
     { title: string; severity: 'low' | 'medium' | 'high' | 'critical'; text: string; action: string; citation: string }[]
   >([]);
@@ -602,6 +605,65 @@ export const IntelligencePage: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={exportingPdf}
+            onClick={async () => {
+              setExportingPdf(true);
+              addToast('info', 'Generating Intelligence PDF...', 'Compiling filtered zone risk and safety metrics.');
+              try {
+                const compiled = compileReportData({
+                  type: filters.zone !== 'all' ? 'zone_report' : 'executive_summary',
+                  parameters: {
+                    dateRange: filters.dateRange,
+                    startDate: filters.startDate,
+                    endDate: filters.endDate,
+                    zones: filters.zone !== 'all' ? [filters.zone] : ['A', 'B', 'C', 'D'],
+                    cameras:
+                      filters.camera !== 'all'
+                        ? [filters.camera]
+                        : ['CAM-01', 'CAM-02', 'CAM-03', 'CAM-04', 'CAM-05', 'CAM-06'],
+                    includeEvidenceThumbnails: true,
+                    maxThumbnails: 6,
+                    includeAINarrative: true,
+                    includePolicyReferences: true,
+                    language: 'en',
+                  },
+                  scans: filteredData.currentScans,
+                  violations: filteredData.currentViols,
+                  incidents,
+                  actions: correctiveActions,
+                  zoneRisks,
+                  userEmail: currentUser?.email || 'safety.lead@safevision.ai',
+                });
+                const blob = await exportReportToPDF(compiled);
+                await repository.saveReport({
+                  id: compiled.reportId,
+                  type: compiled.type,
+                  title: compiled.title,
+                  parameters: compiled.parameters,
+                  summary: compiled.aiNarrative.executiveSummary.slice(0, 200),
+                  createdBy: compiled.generatedBy,
+                  createdAt: compiled.generatedAt,
+                  pdfBlobId: compiled.reportId,
+                  status: 'generated',
+                  reportData: compiled,
+                });
+                await repository.saveReportBlob(compiled.reportId, blob);
+                downloadBlob(blob, `${compiled.reportId}_intelligence_safety_report.pdf`);
+                addToast('success', 'PDF Report Downloaded', `Report ${compiled.reportId} generated.`);
+              } catch (err: any) {
+                addToast('error', 'PDF Generation Failed', err?.message || 'Unable to generate PDF.');
+              } finally {
+                setExportingPdf(false);
+              }
+            }}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-blue-700 hover:from-emerald-500 hover:to-blue-600 disabled:opacity-50 text-xs font-bold text-yellow-200 shadow-md shadow-emerald-500/15 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>{exportingPdf ? 'Generating PDF...' : 'Download PDF Report'}</span>
+          </button>
+
           <button
             onClick={() =>
               navigate(

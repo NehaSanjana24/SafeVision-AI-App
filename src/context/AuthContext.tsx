@@ -7,6 +7,12 @@ interface AuthContextType {
   loading: boolean;
   login: (email: string, pass: string) => Promise<User>;
   register: (name: string, email: string, pass: string, role?: UserRole) => Promise<User>;
+  requestPasswordReset: (email: string) => Promise<{
+    email: string;
+    expiresInMinutes: number;
+    previewCode: string;
+  }>;
+  resetPassword: (email: string, code: string, newPassword: string) => Promise<void>;
   logout: () => void;
   isAdmin: boolean;
   isSupervisor: boolean;
@@ -45,6 +51,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return user;
   };
 
+  const requestPasswordReset = async (email: string) => {
+    return authService.requestPasswordReset(email);
+  };
+
+  const resetPassword = async (email: string, code: string, newPassword: string) => {
+    return authService.resetPassword(email, code, newPassword);
+  };
+
   const logout = () => {
     authService.logout();
     setCurrentUser(null);
@@ -60,6 +74,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         loading,
         login,
         register,
+        requestPasswordReset,
+        resetPassword,
         logout,
         isAdmin,
         isSupervisor,

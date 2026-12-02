@@ -24,19 +24,24 @@ export const BoundingBoxCanvas = forwardRef<BoundingBoxCanvasHandle, BoundingBox
     useImperativeHandle(ref, () => ({
       getAnnotatedDataUrl: () => {
         if (!canvasRef.current || !imgRef.current) return '';
-        // Create an offscreen canvas combining image + annotations
-        const offscreen = document.createElement('canvas');
-        const img = imgRef.current;
-        offscreen.width = img.naturalWidth || 800;
-        offscreen.height = img.naturalHeight || 600;
-        const ctx = offscreen.getContext('2d');
-        if (!ctx) return '';
+        try {
+          // Create an offscreen canvas combining image + annotations
+          const offscreen = document.createElement('canvas');
+          const img = imgRef.current;
+          offscreen.width = img.naturalWidth || 800;
+          offscreen.height = img.naturalHeight || 600;
+          const ctx = offscreen.getContext('2d');
+          if (!ctx) return '';
 
-        // Draw source image
-        ctx.drawImage(img, 0, 0, offscreen.width, offscreen.height);
-        // Draw annotations
-        detector.drawAnnotations(offscreen, img, detections);
-        return offscreen.toDataURL('image/jpeg', 0.9);
+          // Draw source image
+          ctx.drawImage(img, 0, 0, offscreen.width, offscreen.height);
+          // Draw annotations
+          detector.drawAnnotations(offscreen, img, detections);
+          return offscreen.toDataURL('image/jpeg', 0.9);
+        } catch (err) {
+          console.warn('Could not serialize annotated canvas (likely CORS-restricted image):', err);
+          return '';
+        }
       },
     }));
 
