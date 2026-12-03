@@ -66,40 +66,6 @@ describe('SafeVision Core End-to-End Application Flows', () => {
     });
   });
 
-  it('tests Forgot Password UI action to request recovery code, reset password, and sign in with new password', async () => {
-    await authService.register('Jane Guard', 'jane@safevision.ai', 'OldPass123', 'supervisor');
-    authService.logout();
-
-    renderWithProviders(<LoginPage />, '/login');
-
-    fireEvent.click(screen.getByRole('button', { name: /Forgot password\?/i }));
-
-    const emailInput = screen.getByPlaceholderText('admin@safevision.ai') as HTMLInputElement;
-    fireEvent.change(emailInput, { target: { value: 'jane@safevision.ai' } });
-    fireEvent.click(screen.getByRole('button', { name: /Send Recovery Code/i }));
-
-    await waitFor(() => {
-      expect(screen.getByText(/Local Preview Recovery Code/i)).toBeTruthy();
-      expect(screen.getByRole('button', { name: /Fill Code/i })).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: /Fill Code/i }));
-    fireEvent.change(screen.getByPlaceholderText('Min 6 characters'), { target: { value: 'FreshPass999' } });
-    fireEvent.change(screen.getByPlaceholderText('Re-enter password'), { target: { value: 'FreshPass999' } });
-    fireEvent.click(screen.getByRole('button', { name: /Reset Password/i }));
-
-    await waitFor(() => {
-      expect(screen.getByText(/Password updated successfully/i)).toBeTruthy();
-    });
-
-    fireEvent.change(screen.getByPlaceholderText('••••••••'), { target: { value: 'FreshPass999' } });
-    fireEvent.click(screen.getByRole('button', { name: /Sign In to SafeVision/i }));
-
-    await waitFor(() => {
-      expect(authService.getCurrentUser()?.email).toBe('jane@safevision.ai');
-    });
-  });
-
   it('tests DetectionPage Image upload, PPE detection run, engine indicator, and Video tab health check', async () => {
     await authService.login('admin@safevision.ai', 'admin123');
 

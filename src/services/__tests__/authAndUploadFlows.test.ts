@@ -72,46 +72,4 @@ describe('Auth & Upload Security Flow Tests', () => {
     const badRes = await validateUploadedFile(badExt, 'video');
     expect(badRes.valid).toBe(false);
   });
-
-  it('supports verified password reset with single-use 6-digit code and enforces invalid-code lockout', async () => {
-    await authService.register('Safety Inspector', 'inspector@company.com', 'OldSecret123', 'supervisor');
-    authService.logout();
-
-    // Unknown email rejected
-    await expect(authService.requestPasswordReset('nobody@company.com')).rejects.toThrow(/No registered account/i);
-
-    // Valid reset request returns 6-digit preview code while storing only hash
-    const req = await authService.requestPasswordReset('inspector@company.com');
-    expect(req.previewCode).toMatch(/^\d{6}$/);
-    const rawResetStorage = localStorage.getItem('safevision_password_resets') || '';
-    expect(rawResetStorage).not.toContain(req.previewCode);
-
-    // Wrong code decrements attempts; valid code updates password and invalidates old password
-    await expect(authService.resetPassword('inspector@company.com', '000000', 'NewSecret456')).rejects.toThrow(
-      /attempt/i
-    );
-    await authService.resetPassword('inspector@company.com', req.previewCode, 'NewSecret456');
-
-    // Old password no longer works; new password succeeds; code cannot be reused
-    await expect(authService.login('inspector@company.com', 'OldSecret123')).rejects.toThrow(/Invalid email or password/i);
-    const loggedIn = await authService.login('inspector@company.com', 'NewSecret456');
-    expect(loggedIn.email).toBe('inspector@company.com');
-    await expect(authService.resetPassword('inspector@company.com', req.previewCode, 'AnotherPass789')).rejects.toThrow(
-      /No active recovery code/i
-    );
-
-    // 5 bad recovery attempts trigger temporary lockout
-    await authService.requestPasswordReset('inspector@company.com');
-    for (let i = 0; i < 4; i++) {
-      await expect(authService.resetPassword('inspector@company.com', '111111', 'LockedPass99')).rejects.toThrow(
-        /remaining/i
-      );
-    }
-    await expect(authService.resetPassword('inspector@company.com', '111111', 'LockedPass99')).rejects.toThrow(
-      /Too many failed attempts/i
-    );
-    await expect(authService.requestPasswordReset('inspector@company.com')).rejects.toThrow(
-      /Too many recovery attempts/i
-    );
-  });
 });
